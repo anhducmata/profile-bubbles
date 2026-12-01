@@ -28,6 +28,12 @@ let configPath = configDir + "/profiles.json"
 let logPath = NSHomeDirectory() + "/Library/Logs/ProfileBubbles.log"
 
 func log(_ message: String) {
+    // Keep the log small: past 1 MB the old one moves to ProfileBubbles.old.log.
+    if let size = (try? FileManager.default.attributesOfItem(atPath: logPath))?[.size] as? Int, size > 1_000_000 {
+        let old = logPath.replacingOccurrences(of: ".log", with: ".old.log")
+        try? FileManager.default.removeItem(atPath: old)
+        try? FileManager.default.moveItem(atPath: logPath, toPath: old)
+    }
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
     guard let data = line.data(using: .utf8) else { return }
     if let handle = FileHandle(forWritingAtPath: logPath) {
@@ -419,6 +425,18 @@ final class BubbleView: NSView {
 
 // MARK: - App
 
+/// Settings tabs: the window takes the size of the tab shown, keeping its top edge in place.
+final class SettingsTabs: NSTabViewController {
+    override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        super.tabView(tabView, didSelect: tabViewItem)
+        guard let window = view.window, let size = tabViewItem?.viewController?.preferredContentSize, size.height > 0 else { return }
+        let frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        let top = window.frame.maxY
+        window.setFrame(NSRect(x: window.frame.minX, y: top - frame.height, width: frame.width, height: frame.height),
+                        display: true, animate: true)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
     private let loginItem = NSMenuItem(title: tr("Open at Login", "Mở khi đăng nhập"), action: #selector(toggleLoginItem), keyEquivalent: "")
@@ -462,8 +480,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuild(force: true)
         panel.orderFrontRegardless()
         AgentsController.shared.start()
+        Component.agents.moveIfTaken()   // one component per place, even with hand-edited settings
 
         if CommandLine.arguments.contains("--settings") { showSettings() }
+        // Test hook: `--settings-tab 2` opens Settings on that tab.
+        if let i = CommandLine.arguments.firstIndex(of: "--settings-tab"), i + 1 < CommandLine.arguments.count,
+           let tab = Int(CommandLine.arguments[i + 1]) {
+            showSettings()
+            (settingsWindow?.contentViewController as? NSTabViewController)?.selectedTabViewItemIndex = tab
+        }
         // Test hook: `--activate "<profile dir>"` acts as a click on that bubble right after launch.
         if let i = CommandLine.arguments.firstIndex(of: "--activate"), i + 1 < CommandLine.arguments.count,
            let target = profiles.first(where: { $0.dir == CommandLine.arguments[i + 1] }) {
@@ -520,7 +545,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         task.arguments = ["-t", configPath]
         try? task.run()
     }
-    @objc private func screenChanged() { layout() }
+    @objc private func screenChanged() {
+        layout()
+    }
 
     private func rebuild(force: Bool) {
         func mtime(_ path: String) -> Date {
@@ -641,11 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func showSettings() {
         if settingsWindow == nil {
-            let positionPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-            positionPopup.addItems(withTitles: Position.allCases.map(\.title))
-            positionPopup.selectItem(at: Position.allCases.firstIndex(of: Position.current) ?? 0)
-            positionPopup.target = self
-            positionPopup.action = #selector(positionChanged(_:))
+            let positionPopup = makePositionPopup(for: .profiles, action: #selector(positionChanged(_:)))
 
             let sizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
             sizePopup.addItems(withTitles: sizeChoices.map(\.title))
@@ -666,11 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   target: self, action: #selector(toggleAgents(_:)))
             agents.state = AgentsController.enabled ? .on : .off
 
-            let agentPositionPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-            agentPositionPopup.addItems(withTitles: AgentPosition.allCases.map(\.title))
-            agentPositionPopup.selectItem(at: AgentPosition.allCases.firstIndex(of: AgentPosition.current) ?? 0)
-            agentPositionPopup.target = self
-            agentPositionPopup.action = #selector(agentPositionChanged(_:))
+            let agentPositionPopup = makePositionPopup(for: .agents, action: #selector(agentPositionChanged(_:)))
 
             let badges = NSButton(checkboxWithTitle: tr("Long badges with the agent's title", "Nhãn dài có tên agent"),
                                   target: self, action: #selector(toggleAgentBadges(_:)))
@@ -721,59 +740,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hint.textColor = .secondaryLabelColor
             hint.preferredMaxLayoutWidth = 230
 
-            func header(_ text: String) -> NSTextField {
-                let label = NSTextField(labelWithString: text)
-                label.font = .systemFont(ofSize: 13, weight: .semibold)
-                return label
-            }
             let empty = NSGridCell.emptyContentView
-            let rows: [[NSView]] = [
-                [header(tr("Chrome profiles", "Chrome profile")), empty],
-                [empty, profilesBox],
-                [NSTextField(labelWithString: tr("Position:", "Vị trí:")), positionPopup],
-                [empty, hint],
-                [header(tr("Agents", "Agent")), empty],
-                [empty, agents],
-                [NSTextField(labelWithString: tr("Position:", "Vị trí:")), agentPositionPopup],
-                [empty, badges],
-                [empty, claude],
-                [empty, sound],
-                [NSTextField(labelWithString: tr("When finished:", "Khi xong:")), finishedPopup],
-                [NSTextField(labelWithString: tr("When it needs you:", "Khi cần bạn:")), needsYouPopup],
-                [empty, ownSounds],
-                [NSTextField(labelWithString: tr("Quick prompts:", "Lệnh nhanh:")), prompts],
-                [empty, promptsHint],
-                [header(tr("General", "Chung")), empty],
-                [NSTextField(labelWithString: tr("Bubble size:", "Cỡ bong bóng:")), sizePopup],
-                [empty, login]]
-            let grid = NSGridView(views: rows)
-            for (index, row) in rows.enumerated() where row[1] === empty {
-                grid.row(at: index).mergeCells(in: NSRange(location: 0, length: 2))
-                grid.row(at: index).topPadding = index == 0 ? 0 : 12
-                grid.cell(atColumnIndex: 0, rowIndex: index).xPlacement = .leading
-            }
-            grid.column(at: 0).xPlacement = .trailing
-            grid.rowSpacing = 10
-            grid.columnSpacing = 8
-            grid.translatesAutoresizingMaskIntoConstraints = false
+            let label = { (text: String) in NSTextField(labelWithString: text) }
+            // One tab per component, plus General.
+            let pages: [(title: String, symbol: String, rows: [[NSView]])] = [
+                (tr("Chrome profiles", "Chrome profile"), "person.crop.circle", [
+                    [empty, profilesBox],
+                    [label(tr("Position:", "Vị trí:")), positionPopup],
+                    [empty, hint]]),
+                (tr("Agents", "Agent"), "sparkles", [
+                    [empty, agents],
+                    [label(tr("Position:", "Vị trí:")), agentPositionPopup],
+                    [empty, badges],
+                    [empty, claude],
+                    [empty, sound],
+                    [label(tr("When finished:", "Khi xong:")), finishedPopup],
+                    [label(tr("When it needs you:", "Khi cần bạn:")), needsYouPopup],
+                    [empty, ownSounds],
+                    [label(tr("Quick prompts:", "Lệnh nhanh:")), prompts],
+                    [empty, promptsHint]]),
+                (tr("General", "Chung"), "gearshape", [
+                    [label(tr("Bubble size:", "Cỡ bong bóng:")), sizePopup],
+                    [empty, login]])]
 
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 660),
-                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            // All tabs share the widest width; each is as tall as its own rows, and the window
+            // resizes when you switch tabs.
+            let grids = pages.map { makeGrid($0.rows) }
+            let margin: CGFloat = 24
+            let fitted = grids.map(\.fittingSize)
+            let width = (fitted.map(\.width).max() ?? 400) + margin * 2
+            let tabs = SettingsTabs()
+            tabs.tabStyle = .toolbar
+            for (index, (page, grid)) in zip(pages, grids).enumerated() {
+                let size = NSSize(width: width, height: fitted[index].height + margin * 2)
+                let view = NSView(frame: NSRect(origin: .zero, size: size))
+                view.addSubview(grid)
+                NSLayoutConstraint.activate([
+                    grid.topAnchor.constraint(equalTo: view.topAnchor, constant: margin),
+                    grid.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: margin),
+                    grid.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -margin)])
+                let controller = NSViewController()
+                controller.view = view
+                controller.preferredContentSize = size
+                let item = NSTabViewItem(viewController: controller)
+                item.label = page.title
+                item.image = NSImage(systemSymbolName: page.symbol, accessibilityDescription: page.title)
+                tabs.addTabViewItem(item)
+            }
+            let window = NSWindow(contentViewController: tabs)
+            window.styleMask = [.titled, .closable]
             window.title = tr("Profile Bubbles Settings", "Cài đặt Profile Bubbles")
             window.isReleasedWhenClosed = false
-            let content = NSView()
-            content.addSubview(grid)
-            NSLayoutConstraint.activate([
-                grid.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
-                grid.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-                grid.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-                grid.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20)])
-            window.contentView = content
-            window.setContentSize(content.fittingSize)   // exactly as tall as the rows, no stretched gaps
+            window.setContentSize(tabs.tabViewItems.first?.viewController?.preferredContentSize ?? .zero)
             window.center()
             settingsWindow = window
         }
         refreshSoundPopups()   // files may have been added to the sounds folder since last time
+        refreshPositionPopups()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         log("settings: window shown")
@@ -781,7 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleProfiles(_ sender: NSButton) {
         UserDefaults.standard.set(sender.state == .on, forKey: "profilesEnabled")
-        layout()
+        componentsChanged(toggled: .profiles)
     }
 
     @objc private func toggleAgentBadges(_ sender: NSButton) {
@@ -793,12 +816,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let position = AgentPosition.allCases[max(0, sender.indexOfSelectedItem)]
         UserDefaults.standard.set(position.rawValue, forKey: AgentPosition.key)
         AgentsController.shared.layout()
+        refreshPositionPopups()
     }
 
     @objc private func positionChanged(_ sender: NSPopUpButton) {
         let position = Position.allCases[max(0, sender.indexOfSelectedItem)]
         UserDefaults.standard.set(position.rawValue, forKey: "position")
         layout()
+        refreshPositionPopups()
     }
 
     @objc private func quickPromptsChanged(_ sender: NSTextField) {
@@ -838,6 +863,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(URL(fileURLWithPath: AgentSound.customDir))
     }
 
+    // MARK: Positions (one component per place)
+
+    private var positionPopups: [(component: Component, popup: NSPopUpButton)] = []
+
+    private func makePositionPopup(for component: Component, action: Selector) -> NSPopUpButton {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.autoenablesItems = false   // places used by another component are disabled by hand
+        popup.target = self
+        popup.action = action
+        positionPopups.append((component, popup))
+        return popup
+    }
+
+    /// Greys out the places another shown component already uses, and names that component.
+    func refreshPositionPopups() {
+        for (component, popup) in positionPopups {
+            popup.removeAllItems()
+            for index in 0..<component.choiceCount {
+                let owner = component.owner(ofChoice: index)
+                let title = component.choiceTitle(index)
+                popup.addItem(withTitle: owner.map { "\(title) — " + tr("used by \($0.title)", "\($0.title) đang dùng") } ?? title)
+                popup.lastItem?.isEnabled = owner == nil
+            }
+            popup.selectItem(at: component.currentChoice)
+        }
+    }
+
+    /// A component was shown or hidden: it moves off a place someone else uses, then all re-layout.
+    func componentsChanged(toggled: Component? = nil) {
+        toggled?.moveIfTaken()
+        layout()
+        AgentsController.shared.layout()
+        refreshPositionPopups()
+    }
+
+    private func makeGrid(_ rows: [[NSView]]) -> NSGridView {
+        let empty = NSGridCell.emptyContentView
+        let grid = NSGridView(views: rows)
+        for (index, row) in rows.enumerated() where row[1] === empty {
+            grid.row(at: index).mergeCells(in: NSRange(location: 0, length: 2))
+            grid.row(at: index).topPadding = index == 0 ? 0 : 12
+            grid.cell(atColumnIndex: 0, rowIndex: index).xPlacement = .leading
+        }
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowSpacing = 10
+        grid.columnSpacing = 8
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        return grid
+    }
+
     @objc private func toggleAgentSound(_ sender: NSButton) {
         UserDefaults.standard.set(sender.state == .on, forKey: AgentsController.soundKey)
         if sender.state == .on { AgentsController.playFinishedSound() }   // so the user hears which sound it is
@@ -846,7 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleAgents(_ sender: NSButton) {
         UserDefaults.standard.set(sender.state == .on, forKey: AgentsController.enabledKey)
         AgentsController.shared.poll()
-        AgentsController.shared.layout()
+        componentsChanged(toggled: .agents)
     }
 
     @objc private func sizeChanged(_ sender: NSPopUpButton) {

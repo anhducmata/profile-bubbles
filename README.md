@@ -5,7 +5,7 @@
 Small bubbles that always float at the edge of your Mac screen (left by default), one per
 Google Chrome profile. Click a bubble (or press a hotkey) to jump to that profile's window.
 
-Native macOS app: one Swift file, no dependencies, no network access.
+Native macOS app in Swift, no dependencies, no network access.
 
 ## What it does
 
@@ -34,7 +34,8 @@ There is no prebuilt download yet: the app is not notarized, so build it yoursel
 
 ## Settings
 
-Right-click a bubble → **Settings…**
+Right-click a bubble → **Settings…** The window has a tab for each component (Chrome profiles,
+Agents) and one for General.
 
 | Setting | Options |
 |---|---|
@@ -88,10 +89,6 @@ Clicking the bubble, or the card itself, opens the agent's tab in Orca.
 A finished agent's card has a **✕ Remove** button that takes its bubble off the row. The bubble
 comes back when that agent starts working again.
 
-The card also has a reply box: type and press Return to send your own message to the agent (it is
-queued when the agent is working, and goes through the menu's "Type something" option when a
-question is open). Escape closes the card. If the screen changed before sending, the text is put on
-the clipboard and the app jumps to the tab.
 
 Each button reads the terminal again first and acts only when the screen still shows what the card
 showed; otherwise it jumps to the tab.
@@ -111,11 +108,17 @@ a restart to be seen.
 - The bubble, the state ring, the finished sound and the last message work as for Orca agents. A
   permission request or a question shows on the bar as text.
 - A click brings forward the app that holds the session, not the exact tab.
-- There are no buttons and no reply box: without Orca the app has no way to type into the session.
+- There are no buttons: without Orca the app has no way to type into the session.
 - "Needs approval" stays on until the approved tool has finished, since Claude Code sends no event
   at the moment you approve.
 - The hooks call the app's binary at the path it had when you ticked the box. If you move the app,
   untick and tick the box again.
+
+### One component per place
+
+Chrome profiles and agents each need their own place. In Settings, a place already
+used by another shown component is greyed out and names that component. Turning a component on
+while its place is taken moves it to the first free place.
 
 ## Permissions
 
