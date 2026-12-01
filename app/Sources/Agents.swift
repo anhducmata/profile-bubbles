@@ -316,13 +316,8 @@ enum AgentPosition: String, CaseIterable {
 
 // MARK: - Views
 
-/// A floating panel that can take the keyboard (for the reply box) without activating this app.
-final class KeyPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-}
-
-func makeFloatingPanel(takesKeyboard: Bool = false) -> NSPanel {
-    let p = (takesKeyboard ? KeyPanel.self : NSPanel.self).init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+func makeFloatingPanel() -> NSPanel {
+    let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     p.isOpaque = false
     p.backgroundColor = .clear
     p.hasShadow = false
@@ -333,18 +328,7 @@ func makeFloatingPanel(takesKeyboard: Bool = false) -> NSPanel {
     // After isFloatingPanel, which resets the level to .floating. Only a level above the menu
     // bar lets the panel sit in the menu bar strip (around the notch) instead of being pushed below it.
     p.level = .statusBar
-    if takesKeyboard {
-        p.becomesKeyOnlyIfNeeded = true
-        p.appearance = NSAppearance(named: .darkAqua)
-    }
     return p
-}
-
-/// The menu option that opens a text field ("Type something", "No, and tell Claude what to do
-/// differently"): a typed reply goes through it.
-func typingOption(_ prompt: AgentPrompt) -> AgentOption? {
-    prompt.options.first { $0.label.lowercased().hasPrefix("type something") }
-        ?? prompt.options.first { $0.label.lowercased().contains("tell claude") }
 }
 
 final class AgentBubbleView: NSView {
@@ -532,7 +516,7 @@ final class PillView: NSView {
 
 // MARK: - Controller
 
-final class AgentsController: NSObject, NSTextFieldDelegate {
+final class AgentsController: NSObject {
     static let shared = AgentsController()
     static let enabledKey = "agentBubbles"
     static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
@@ -545,15 +529,16 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
 
     private let rowPanel = makeFloatingPanel()
     private let barPanel = makeFloatingPanel()
-    private let cardPanel = makeFloatingPanel(takesKeyboard: true)
-    private let replyField = NSTextField(string: "")
-    /// True while the user is in the reply box: the card then stays put and is not redrawn.
-    private var replying: Bool { cardPanel.isVisible && cardPanel.isKeyWindow }
+    private let cardPanel = makeFloatingPanel()
     private var cardAgentID: String?
     private var cardInput: String??          // input box text of the hovered agent; nil until read
     private var cardTimer: Timer?
     private var cardTicks = 0
     private var bubbleFrames: [String: NSRect] = [:]   // screen frame of each agent's bubble
+    // Used only on the polling queue.
+    private var handleCache: [String: String] = [:]
+    private var handlesFetchedAt = Date.distantPast
+    private var promptCache: [String: (key: String, prompt: AgentPrompt?)] = [:]
     /// Width the profile bubbles take on each side of the notch (set by the profile layout).
     static var profileNotchLeft: CGFloat = 0
     static var profileNotchRight: CGFloat = 0
@@ -578,7 +563,7 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
     }
 
     func start() {
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.poll() }
+        scheduleNextPoll()
         poll()
         // Test hook: `--show-card <n>` opens the hover card of bubble n and pins it for 20 seconds.
         if let i = CommandLine.arguments.firstIndex(of: "--show-card"), i + 1 < CommandLine.arguments.count,
@@ -593,6 +578,23 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
     }
 
     // MARK: Polling
+
+    /// Every `orca` call costs about 80 ms of CPU, so the app polls often only while something is
+    /// going on: every 2 s while an agent works or needs you, 5 s when all are idle, 10 s with no
+    /// agent at all or Orca closed. A hover card refreshes its own agent separately.
+    private var pollInterval: TimeInterval {
+        if agents.contains(where: { $0.state == "working" || $0.needsYou }) { return 2 }
+        return agents.isEmpty ? 10 : 5
+    }
+
+    private func scheduleNextPoll() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: false) { [weak self] _ in
+            self?.poll()
+            self?.scheduleNextPoll()
+        }
+        timer?.tolerance = 0.3   // lets macOS group the wakeups
+    }
 
     func poll() {
         guard AgentsController.enabled else {
@@ -665,12 +667,20 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
         }
         if visible.isEmpty { return [] }
 
-        var handles: [String: String] = [:]
-        for t in Orca.run(["terminal", "list"])?["terminals"] as? [[String: Any]] ?? [] {
-            guard let tab = t["tabId"] as? String, let leaf = t["leafId"] as? String,
-                  let handle = t["handle"] as? String else { continue }
-            handles["\(tab):\(leaf)"] = handle
+        // Terminal handles rarely change: ask Orca again only for a pane it has not named yet,
+        // or after a while (a closed and reopened pane gets a new handle).
+        let panes = Set(visible.compactMap { $0["paneKey"] as? String })
+        if !panes.isSubset(of: handleCache.keys) || Date().timeIntervalSince(handlesFetchedAt) > 60 {
+            var handles: [String: String] = [:]
+            for t in Orca.run(["terminal", "list"])?["terminals"] as? [[String: Any]] ?? [] {
+                guard let tab = t["tabId"] as? String, let leaf = t["leafId"] as? String,
+                      let handle = t["handle"] as? String else { continue }
+                handles["\(tab):\(leaf)"] = handle
+            }
+            handleCache = handles
+            handlesFetchedAt = Date()
         }
+        let handles = handleCache
 
         var result: [Agent] = visible.compactMap { row in
             guard let pane = row["paneKey"] as? String else { return nil }
@@ -678,9 +688,20 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
                          workspace: row["workspace"] as? String ?? "", title: row["title"] as? String ?? "",
                          handle: handles[pane], lastMessage: row["lastAssistantMessage"] as? String ?? "", prompt: nil)
         }
-        for index in result.indices where result[index].needsYou {
-            if let handle = result[index].handle { result[index].prompt = parsePrompt(Orca.screen(of: handle)) }
+        // The menu of an agent that needs the user, read from its screen. While Orca reports no
+        // change for that agent the menu is the same, so the last reading is reused.
+        var prompts: [String: (key: String, prompt: AgentPrompt?)] = [:]
+        for (index, row) in zip(result.indices, visible.filter { $0["paneKey"] is String }) where result[index].needsYou {
+            guard let handle = result[index].handle else { continue }
+            let key = "\(result[index].state)|\(row["updatedAt"] as? Double ?? 0)"
+            if let cached = promptCache[result[index].id], cached.key == key {
+                result[index].prompt = cached.prompt
+            } else {
+                result[index].prompt = parsePrompt(Orca.screen(of: handle))
+            }
+            prompts[result[index].id] = (key, result[index].prompt)
         }
+        promptCache = prompts
         return result
     }
 
@@ -752,7 +773,7 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
         rowPanel.setFrame(frame, display: true)
         rowPanel.orderFrontRegardless()
         layoutBar(beside: frame, screen: screen)
-        if cardAgentID != nil && !replying { renderCard() }   // keep an open card in step with the new state
+        if cardAgentID != nil { renderCard() }   // keep an open card in step with the new state
     }
 
     private func pill(_ text: String, accent: Bool = false, tooltip: String? = nil, action: @escaping () -> Void) -> PillView {
@@ -973,8 +994,7 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
     }
 
     func showCard(for id: String) {
-        guard cardAgentID != id, !(replying && !replyField.stringValue.isEmpty) else { return }
-        replyField.stringValue = ""
+        guard cardAgentID != id else { return }
         cardAgentID = id
         cardInput = nil
         renderCard()
@@ -1000,7 +1020,7 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
                 DispatchQueue.main.async {
                     guard let self = self, self.cardAgentID == id, activity != self.cardActivity else { return }
                     self.cardActivity = activity
-                    if !self.replying { self.renderCard() }
+                    self.renderCard()
                 }
             }
             return
@@ -1013,7 +1033,7 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
                 if note != self.lastInputNote { self.lastInputNote = note; log("agents: input box: \(note)") }
                 if case .some(let old) = self.cardInput, old == found.text { return }
                 self.cardInput = .some(found.text)
-                if !self.replying { self.renderCard() }
+                self.renderCard()
             }
         }
     }
@@ -1022,7 +1042,6 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
         guard let id = cardAgentID, let bubble = bubbleRect(id) else { hideCard(); return }
         cardTicks += 1
         if cardTicks % 8 == 0 { refreshCardInput() }
-        if replying { return }   // typing a reply: Escape, sending, or a click elsewhere ends it
         let mouse = NSEvent.mouseLocation
         if !bubble.insetBy(dx: -2, dy: -2).contains(mouse) && !cardPanel.frame.insetBy(dx: -4, dy: -4).contains(mouse) { hideCard() }
     }
@@ -1031,66 +1050,7 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
         cardTimer?.invalidate()
         cardTimer = nil
         cardAgentID = nil
-        replyField.stringValue = ""
         cardPanel.orderOut(nil)
-    }
-
-    // MARK: Reply box
-
-    /// Whether a typed reply can be delivered in the agent's current state, and what the box says.
-    private func replyPlaceholder(for agent: Agent) -> String? {
-        guard agent.handle != nil else { return nil }
-        if let prompt = agent.prompt {
-            guard let option = typingOption(prompt) else { return nil }
-            return option.label.lowercased().contains("tell claude")
-                ? tr("Say what to do instead, Return to send", "Nói cần làm gì khác, Return để gửi")
-                : tr("Type your own answer, Return to send", "Gõ câu trả lời riêng, Return để gửi")
-        }
-        return agent.state == "working" ? tr("Message (queued while it works), Return to send", "Nhắn (xếp hàng khi đang chạy), Return để gửi")
-                                        : tr("Reply, Return to send", "Trả lời, Return để gửi")
-    }
-
-    @objc private func sendReply() {
-        let text = replyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, let id = cardAgentID, let agent = agents.first(where: { $0.id == id }),
-              let handle = agent.handle else { return }
-        hideCard()
-        queue.async { [weak self] in
-            let screen = Orca.screen(of: handle)
-            func send(_ args: [String]) -> Bool { Orca.run(["terminal", "send", "--terminal", handle] + args) != nil }
-            var outcome = "skipped, the screen changed; jumping instead"
-            if let prompt = parsePrompt(screen) {
-                // A menu is open: choose its typing option, then type. Orca refuses text plus
-                // Enter in one go while a menu shows, so they are sent separately.
-                if prompt == agent.prompt, let option = typingOption(prompt) {
-                    var ok = send(["--text", String(option.number)])
-                    Thread.sleep(forTimeInterval: 0.5)
-                    ok = ok && send(["--text", text])
-                    Thread.sleep(forTimeInterval: 0.3)
-                    ok = ok && send(["--enter"])
-                    outcome = ok ? "sent through menu option \(option.number)" : "send failed"
-                }
-            } else if inputText(screen) == "" {
-                // Only the terminal's own input box has to be empty. A prompt the agent suggests
-                // sits in Orca's composer, not in the terminal, so it is not in the way.
-                outcome = send(["--text", text, "--enter"]) ? "sent" : "send failed"
-            }
-            log("agents: reply (\(text.count) chars): \(outcome)")
-            DispatchQueue.main.async {
-                if outcome.hasPrefix("skipped") {
-                    // Do not lose what was typed: it goes to the clipboard before the jump.
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                    self?.jump(to: agent)
-                }
-                self?.poll()
-            }
-        }
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        if selector == #selector(NSResponder.cancelOperation(_:)) { hideCard(); return true }
-        return false
     }
 
     private func renderCard() {
@@ -1125,28 +1085,6 @@ final class AgentsController: NSObject, NSTextFieldDelegate {
             add(text, gap: 12)
         }
 
-        if let placeholder = replyPlaceholder(for: agent) {
-            let box = NSView(frame: NSRect(x: 0, y: 0, width: inner, height: 30))
-            box.wantsLayer = true
-            box.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.1).cgColor
-            box.layer?.cornerRadius = 8
-            replyField.removeFromSuperview()
-            replyField.placeholderString = placeholder
-            replyField.font = .systemFont(ofSize: 12.5)
-            replyField.isBordered = false
-            replyField.drawsBackground = false
-            replyField.focusRingType = .none
-            replyField.textColor = .white
-            replyField.lineBreakMode = .byTruncatingHead
-            replyField.cell?.usesSingleLineMode = true
-            (replyField.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = false   // only Return sends
-            replyField.target = self
-            replyField.action = #selector(sendReply)
-            replyField.delegate = self
-            replyField.frame = NSRect(x: 8, y: 6, width: inner - 16, height: 18)
-            box.addSubview(replyField)
-            add(box, gap: 10)
-        }
 
         // Buttons flow onto as many lines as they need.
         var x = pad
